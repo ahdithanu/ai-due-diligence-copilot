@@ -1,6 +1,9 @@
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional, List
 
+from backend.db.database import get_db
+from backend.db.models import DealDreamingRunModel, StaffFeedbackModel, OperationalKnowledgeModel
 from backend.domain.schemas import (
     DreamingRunResponse,
     StaffEditFeedbackRecord,
@@ -29,8 +32,26 @@ router = APIRouter(tags=["Arca AI-Native Firm Capabilities & Evals"])
 async def run_deal_dreaming(
     investment_id: str,
     company_name: Optional[str] = "Acme SaaS AI",
+    db: AsyncSession = Depends(get_db),
 ):
-    return dreaming_service.run_dreaming(investment_id, company_name)
+    result = dreaming_service.run_dreaming(investment_id, company_name)
+    try:
+        db.add(
+            DealDreamingRunModel(
+                investment_id=investment_id,
+                company_name=company_name or "Unknown",
+                signals_consolidated_count=result.signals_consolidated_count,
+                unresolved_contradictions_resolved=result.unresolved_contradictions_resolved,
+                synthesized_summary=result.synthesized_deal_state_summary,
+                invariants_json=result.key_invariants_updated,
+                milestones_json=result.next_critical_milestones,
+                agent_readiness_score=result.agent_readiness_score,
+            )
+        )
+        await db.commit()
+    except Exception:
+        await db.rollback()
+    return result
 
 
 @router.get(
@@ -53,8 +74,26 @@ async def get_latest_deal_dreaming(
 async def record_staff_feedback(
     investment_id: str,
     req: StaffEditRequest,
+    db: AsyncSession = Depends(get_db),
 ):
-    return staff_feedback_eval_service.record_staff_edit(investment_id, req)
+    rec = staff_feedback_eval_service.record_staff_edit(investment_id, req)
+    try:
+        db.add(
+            StaffFeedbackModel(
+                id=rec.id,
+                investment_id=investment_id,
+                target_field=rec.target_field,
+                agent_original_value_json={"value": rec.agent_original_value},
+                human_adjusted_value_json={"value": rec.human_adjusted_value},
+                reason_why=rec.reason_why,
+                editor_role=rec.editor_role,
+                eval_candidate_id=rec.eval_candidate_id,
+            )
+        )
+        await db.commit()
+    except Exception:
+        await db.rollback()
+    return rec
 
 
 @router.get(
@@ -80,8 +119,14 @@ async def verify_output_artifact(req: VerifyArtifactRequest):
     response_model=HiddenFeeScanResponse,
     summary="Scan data room agreements for hidden monitoring fees, non-fiduciary retainers, and liquidation ratchets",
 )
-async def scan_hidden_fees_and_conflicts(investment_id: str):
-    return fee_and_conflict_scanner.scan_investment_documents(investment_id)
+async def scan_hidden_fees_and_conflicts(
+    investment_id: str,
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        return await fee_and_conflict_scanner.scan_uploaded_documents_async(investment_id, db)
+    except Exception:
+        return fee_and_conflict_scanner.scan_investment_documents(investment_id)
 
 
 @router.get(

@@ -166,4 +166,62 @@ class JobModel(Base):
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
 
+class DealDreamingRunModel(Base):
+    __tablename__ = "deal_dreaming_runs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    investment_id: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    company_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    signals_consolidated_count: Mapped[int] = mapped_column(Integer, default=0)
+    unresolved_contradictions_resolved: Mapped[int] = mapped_column(Integer, default=0)
+    synthesized_summary: Mapped[str] = mapped_column(Text, nullable=False)
+    invariants_json: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)
+    milestones_json: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)
+    agent_readiness_score: Mapped[float] = mapped_column(Float, default=0.0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class StaffFeedbackModel(Base):
+    __tablename__ = "staff_feedback_records"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    investment_id: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    target_field: Mapped[str] = mapped_column(String(255), nullable=False)
+    agent_original_value_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    human_adjusted_value_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    reason_why: Mapped[str] = mapped_column(Text, nullable=False)
+    editor_role: Mapped[str] = mapped_column(String(100), default="Deal Lead")
+    eval_candidate_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class OperationalKnowledgeModel(Base):
+    __tablename__ = "operational_knowledge_items"
+
+    id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    category: Mapped[str] = mapped_column(String(100), nullable=False)
+    content_markdown: Mapped[str] = mapped_column(Text, nullable=False)
+    last_edited_by: Mapped[str] = mapped_column(String(100), default="Head of Private Equity Operations")
+    citations_count: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class TraceTelemetryModel(Base):
+    __tablename__ = "trace_telemetry"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    investment_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True, index=True)
+    org_id: Mapped[str] = mapped_column(String(100), default="org_sequoia_apex", index=True)
+    operation: Mapped[str] = mapped_column(String(100), nullable=False)
+    model_name: Mapped[str] = mapped_column(String(100), default="mock")
+    latency_ms: Mapped[float] = mapped_column(Float, default=0.0)
+    prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    completion_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    guardrail_passed: Mapped[bool] = mapped_column(Boolean, default=True)
+    metadata_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+
 

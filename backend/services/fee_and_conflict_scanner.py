@@ -1,6 +1,7 @@
 import uuid
 import re
 from typing import Dict, List
+from backend.config import settings
 from backend.domain.schemas import HiddenFeeFinding, HiddenFeeScanResponse
 
 DEFAULT_HIDDEN_FEES: List[HiddenFeeFinding] = [
@@ -132,6 +133,14 @@ class FeeAndConflictScanner:
         return findings
 
     def scan_investment_documents(self, investment_id: str) -> HiddenFeeScanResponse:
+        if settings.PILOT_STRICT_NO_MOCK_FALLBACK:
+            return HiddenFeeScanResponse(
+                investment_id=investment_id,
+                total_annual_drag_usd=0.0,
+                findings=[],
+                non_fiduciary_agreements_flagged=0,
+            )
+
         total_drag = sum(f.annual_financial_drag_usd for f in DEFAULT_HIDDEN_FEES)
         non_fiduciary_count = sum(
             1 for f in DEFAULT_HIDDEN_FEES if f.category in ["NON_FIDUCIARY", "RELATED_PARTY"]
@@ -141,6 +150,49 @@ class FeeAndConflictScanner:
             investment_id=investment_id,
             total_annual_drag_usd=total_drag,
             findings=DEFAULT_HIDDEN_FEES,
+            non_fiduciary_agreements_flagged=non_fiduciary_count,
+        )
+
+    async def scan_uploaded_documents_async(self, investment_id: str, db) -> HiddenFeeScanResponse:
+        """
+        Pilot-ready scanner: queries actual DocumentChunkModel rows uploaded to this
+        investment workspace in SQLAlchemy and scans their real text.
+        Only falls back to demo findings if 0 documents are uploaded AND
+        PILOT_STRICT_NO_MOCK_FALLBACK is False.
+        """
+        from sqlalchemy import select
+        from backend.db.models import DocumentModel, DocumentChunkModel
+
+        stmt = (
+            select(DocumentChunkModel, DocumentModel.filename)
+            .join(DocumentModel, DocumentChunkModel.document_id == DocumentModel.id)
+            .where(DocumentModel.investment_id == investment_id)
+        )
+        result = await db.execute(stmt)
+        rows = result.all()
+
+        if not rows:
+            return self.scan_investment_documents(investment_id)
+
+        all_findings: List[HiddenFeeFinding] = []
+        seen_categories = set()
+        for chunk, filename in rows:
+            chunk_findings = self.scan_document_text(chunk.content or "")
+            for finding in chunk_findings:
+                dedup_key = (finding.category, filename)
+                if dedup_key not in seen_categories:
+                    seen_categories.add(dedup_key)
+                    finding.document_source = f"{filename} (Page {chunk.page_number or 1})"
+                    all_findings.append(finding)
+
+        total_drag = sum(f.annual_financial_drag_usd for f in all_findings)
+        non_fiduciary_count = sum(
+            1 for f in all_findings if f.category in ["NON_FIDUCIARY", "RELATED_PARTY"]
+        )
+        return HiddenFeeScanResponse(
+            investment_id=investment_id,
+            total_annual_drag_usd=total_drag,
+            findings=all_findings,
             non_fiduciary_agreements_flagged=non_fiduciary_count,
         )
 

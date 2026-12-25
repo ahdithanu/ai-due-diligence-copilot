@@ -2,10 +2,13 @@ import os
 import re
 import uuid
 import csv
+import base64
 import zipfile
 import xml.etree.ElementTree as ET
-from typing import List, Dict, Any, Tuple
+from typing import List, Dict, Any, Tuple, Optional
+import httpx
 from pypdf import PdfReader
+from backend.config import settings
 from backend.domain.schemas import DocumentChunk
 
 class DocumentParserService:
@@ -212,10 +215,136 @@ class DocumentParserService:
 
         return chunks
 
+    def _reconstruct_financial_tables(self, raw_text: str) -> str:
+        """
+        Detects multi-column tabular rows (e.g. financial statements, QoE schedules, cap tables)
+        separated by 2+ spaces or tabs and converts them to Markdown pipe tables so numbers
+        remain aligned to their column headers during chunking.
+        """
+        lines = raw_text.splitlines()
+        out_lines: List[str] = []
+        in_table = False
+
+        for line in lines:
+            stripped = line.strip()
+            if not stripped:
+                in_table = False
+                out_lines.append("")
+                continue
+
+            # Split on 2+ spaces or tabs
+            cols = [c.strip() for c in re.split(r"(?:\t| {2,})", stripped) if c.strip()]
+            has_numeric = any(re.search(r"[\$€£]?\d[\d,\.]*%?", c) for c in cols[1:]) if len(cols) >= 3 else False
+
+            if len(cols) >= 3 and has_numeric:
+                if not in_table:
+                    in_table = True
+                out_lines.append("| " + " | ".join(cols) + " |")
+            else:
+                in_table = False
+                out_lines.append(line)
+
+        return "\n".join(out_lines)
+
+    def inspect_pdf_ocr_needs(self, file_path: str) -> Dict[str, Any]:
+        """
+        Detects scanned or image-only PDF pages with low extracted text density (<40 chars).
+        """
+        reader = PdfReader(file_path)
+        scanned_pages: List[int] = []
+        total_pages = len(reader.pages)
+        for idx, page in enumerate(reader.pages):
+            txt = (page.extract_text() or "").strip()
+            if len(txt) < 40:
+                scanned_pages.append(idx + 1)
+
+        return {
+            "total_pages": total_pages,
+            "scanned_pages": scanned_pages,
+            "needs_ocr": len(scanned_pages) > 0,
+            "ocr_page_ratio": round(len(scanned_pages) / max(1, total_pages), 2),
+        }
+
+    async def extract_pdf_with_vision_async(
+        self,
+        file_path: str,
+        document_id: str,
+        http_client: Optional[httpx.AsyncClient] = None,
+    ) -> List[DocumentChunk]:
+        """
+        Pilot-ready Multimodal PDF Extraction via Google Gemini API.
+        Preserves complex financial tables, QoE footnotes, and scanned cap table pages.
+        Falls back cleanly to pypdf table-aware extraction if GEMINI_API_KEY is not set.
+        """
+        gemini_key = settings.GEMINI_API_KEY or os.getenv("GEMINI_API_KEY", "").strip()
+        if not gemini_key:
+            return self._parse_pdf(file_path, document_id)
+
+        with open(file_path, "rb") as f:
+            pdf_b64 = base64.b64encode(f.read()).decode("ascii")
+
+        model = "gemini-2.0-flash"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
+        payload = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "text": (
+                                "Extract all text and financial tables from this investment due diligence PDF. "
+                                "Render every financial table as a clean GitHub-Flavored Markdown table preserving exact numbers, "
+                                "currency symbols, percentages, and footnotes. Separate pages with '--- PAGE N ---'."
+                            )
+                        },
+                        {
+                            "inline_data": {
+                                "mime_type": "application/pdf",
+                                "data": pdf_b64,
+                            }
+                        },
+                    ],
+                }
+            ]
+        }
+
+        try:
+            if http_client is not None:
+                resp = await http_client.post(url, json=payload)
+            else:
+                async with httpx.AsyncClient(timeout=60.0) as client:
+                    resp = await client.post(url, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            extracted_md = data["candidates"][0]["content"]["parts"][0]["text"]
+            cleaned = self._clean_text(extracted_md)
+            raw_chunks = self._chunk_text(cleaned)
+            return [
+                DocumentChunk(
+                    id=str(uuid.uuid4()),
+                    document_id=document_id,
+                    chunk_index=idx,
+                    content=c,
+                    page_number=idx + 1,
+                    section_title=self._extract_section_title(c),
+                    char_count=len(c),
+                )
+                for idx, c in enumerate(raw_chunks)
+            ]
+        except Exception:
+            return self._parse_pdf(file_path, document_id)
+
     def _clean_text(self, text: str) -> str:
-        # Remove null bytes and excessive inline whitespace while preserving paragraph breaks
+        # Remove null bytes, preserve tabular rows as Markdown tables, then normalize whitespace
         text = text.replace("\x00", "")
-        text = re.sub(r"[ \t]+", " ", text)
+        text = self._reconstruct_financial_tables(text)
+        cleaned_lines = []
+        for line in text.splitlines():
+            if line.startswith("| ") and line.endswith(" |"):
+                cleaned_lines.append(line)
+            else:
+                cleaned_lines.append(re.sub(r"[ \t]+", " ", line))
+        text = "\n".join(cleaned_lines)
         text = re.sub(r"\n\s*\n+", "\n\n", text)
         return text.strip()
 
