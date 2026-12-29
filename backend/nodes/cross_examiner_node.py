@@ -139,7 +139,12 @@ class CrossExaminerNode(BaseNode):
                 existing_contradiction_keys.add(key)
                 existing_contradiction_keys.add((record.claim_b_id, record.claim_a_id))
 
-        if any(c.status != "RESOLVED" and c.materiality in [MaterialityLevel.HIGH, MaterialityLevel.CRITICAL] for c in state.contradictions):
+        if any(
+            c.status != "RESOLVED"
+            and c.materiality in [MaterialityLevel.HIGH, MaterialityLevel.CRITICAL]
+            and c.id not in state.reviewed_item_ids
+            for c in state.contradictions
+        ):
             state.human_review_required = True
             reason = f"Cross-examination identified {len(state.contradictions)} unresolved evidence contradiction(s)."
             if reason not in state.human_review_reasons:

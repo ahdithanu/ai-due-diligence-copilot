@@ -1,4 +1,4 @@
-from typing import Dict, Any, Callable, Optional, Union, List, AsyncGenerator
+from typing import Dict, Any, Callable, List, Optional, AsyncGenerator, Tuple, TypedDict
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 import logging
@@ -7,8 +7,11 @@ import time
 import uuid
 from datetime import datetime, timezone
 
+from langgraph.errors import GraphRecursionError
+from langgraph.graph import StateGraph, START, END
+
 from backend.domain.schemas import (
-    DiligenceState, DiligenceStatus, ExecutionLogEntry, ExecutionState,
+    DiligenceState, DiligenceStatus, ExecutionState,
     FailureDetails, CheckpointRecord
 )
 from backend.engine.node import BaseNode
@@ -19,7 +22,12 @@ from backend.db.models import (
 
 logger = logging.getLogger(__name__)
 
-END = "__end__"
+
+class EngineState(TypedDict):
+    diligence: DiligenceState
+    next: str
+    events: List[Dict[str, Any]]  # progress events from the node that just ran
+
 
 class ConditionalEdge:
     def __init__(self, condition_fn: Callable[[DiligenceState], str], path_map: Optional[Dict[str, str]] = None):
@@ -33,8 +41,12 @@ class ConditionalEdge:
 
 class GraphEngine:
     """
-    State machine graph engine supporting node execution, conditional edges,
-    loop state retention, checkpoint persistence, execution failure recovery, and async persistence.
+    Runs diligence nodes on LangGraph, and adds what this app needs around each one:
+    escalation policies, human pauses, checkpoints and failure records in our own database.
+
+    That database is the only record of a paused run. LangGraph's own checkpointer is
+    deliberately not used, because the API also edits saved state between runs (conflict
+    resolution, retry, pause) and a second copy would drift from it.
     """
 
     def __init__(self, name: str = "diligence_graph"):
@@ -161,116 +173,12 @@ class GraphEngine:
         start_node: Optional[str] = None
     ) -> DiligenceState:
         """
-        Execute the graph state machine starting from entry_point or start_node.
+        Execute the graph from the entry point, or from start_node, until it finishes,
+        fails, or pauses for a human.
         """
-        entry = start_node or self.entry_point
-        if not entry:
-            raise ValueError("Graph entry point is not set.")
-
-        state = initial_state
-        if state.execution_state in [ExecutionState.FAILED, ExecutionState.PAUSED]:
-            state.execution_state = ExecutionState.RUNNING
-
-        current_node_name = entry
-        step_count = 0
-
-        while current_node_name != END and step_count < self.max_step_limit:
-            step_count += 1
-            node = self.nodes.get(current_node_name)
-            if not node:
-                raise RuntimeError(f"Node '{current_node_name}' referenced but not found in graph.")
-
-            iteration = state.iteration_counts.get(current_node_name, 0)
-            state.iteration_counts[current_node_name] = iteration + 1
-
-            # Execute node with error handling
-            logger.info(f"Executing graph node '{current_node_name}' (iteration {iteration + 1})")
-            try:
-                state = await node.execute(state, iteration=iteration)
-            except Exception as e:
-                logger.error(f"Execution error in node '{current_node_name}': {e}", exc_info=True)
-                state.execution_state = ExecutionState.FAILED
-                state.status = DiligenceStatus.FAILED
-
-                last_cp_id = state.checkpoint_history[-1].checkpoint_id if state.checkpoint_history else None
-
-                state.failure_details = FailureDetails(
-                    failed_node=current_node_name,
-                    error_type=type(e).__name__,
-                    error_message=str(e),
-                    retryable=True,
-                    last_successful_checkpoint_id=last_cp_id,
-                    suggested_recovery_action=f"Retry execution from node '{current_node_name}' or checkpoint '{last_cp_id}'",
-                    affected_artifacts=[]
-                )
-
-                if db_session is not None:
-                    await self._persist_failure_and_checkpoint(state, current_node_name, e, db_session)
-                break
-
-            # Apply deployment policies (evaluation thresholds, escalation rules)
-            self._apply_deployment_config_policies(state, current_node_name, iteration + 1)
-
-            # Determine next node via conditional edge or normal edge
-            next_node = END
-            if current_node_name in self.conditional_edges:
-                cond_edge = self.conditional_edges[current_node_name]
-                next_node = cond_edge.resolve(state)
-            elif current_node_name in self.edges:
-                next_node = self.edges[current_node_name]
-
-            # Update latest execution log with next edge selected
-            if state.execution_history:
-                state.execution_history[-1].next_edge_selected = next_node
-
-            # Record CheckpointRecord in state
-            cp_id = str(uuid.uuid4())
-            exec_id = state.execution_history[-1].execution_id if state.execution_history else str(uuid.uuid4())
-            dep_id = state.deployment_id or (state.deployment_config.deployment_id if state.deployment_config else "default")
-
-            eval_summary = None
-            if state.execution_history and state.execution_history[-1].evaluation_result:
-                eval_summary = state.execution_history[-1].evaluation_result.model_dump(mode="json")
-            elif state.evaluations:
-                matching_evals = [ev for ev in state.evaluations if ev.target_node == current_node_name]
-                if matching_evals:
-                    eval_summary = matching_evals[-1].model_dump(mode="json")
-
-            checkpoint_rec = CheckpointRecord(
-                checkpoint_id=cp_id,
-                execution_id=exec_id,
-                deployment_id=dep_id,
-                investment_id=state.investment_id,
-                node_id=current_node_name,
-                graph_state_version=1,
-                iteration_count=iteration + 1,
-                evaluation_results=eval_summary or {},
-                routing_decision=next_node,
-                status=state.execution_state,
-                timestamp=datetime.now(timezone.utc)
-            )
-            state.checkpoint_history.append(checkpoint_rec)
-
-            # Async DB persistence if db_session is provided
-            if db_session is not None:
-                await self._persist_state_and_checkpoint(state, checkpoint_rec, db_session)
-
-            # Check if human review is required
-            if state.human_review_required or state.status == DiligenceStatus.HUMAN_REVIEW or state.execution_state == ExecutionState.WAITING_FOR_HUMAN:
-                logger.info(f"Human review required. Interrupting graph execution after node '{current_node_name}'.")
-                state.execution_state = ExecutionState.WAITING_FOR_HUMAN
-                state.status = DiligenceStatus.HUMAN_REVIEW
-                break
-
-            current_node_name = next_node
-
-        if step_count >= self.max_step_limit:
-            logger.warning(f"Graph execution hit step limit of {self.max_step_limit}")
-
-        if current_node_name == END and state.execution_state == ExecutionState.RUNNING:
-            state.execution_state = ExecutionState.COMPLETED
-
-        return state
+        async for _ in self._events(initial_state, db_session, start_node):
+            pass
+        return initial_state
 
     async def run_stream(
         self,
@@ -279,150 +187,268 @@ class GraphEngine:
         start_node: Optional[str] = None
     ) -> AsyncGenerator[str, None]:
         """
-        Execute the graph state machine starting from entry_point or start_node,
-        yielding Server-Sent Events (SSE) JSON lines as nodes begin and complete execution.
+        Same as run(), yielding Server-Sent Events (SSE) JSON lines as nodes begin and
+        complete execution.
         """
-        entry = start_node or self.entry_point
-        if not entry:
-            raise ValueError("Graph entry point is not set.")
+        async for event in self._events(initial_state, db_session, start_node):
+            yield f"data: {json.dumps(event)}\n\n"
 
         state = initial_state
-        if state.execution_state in [ExecutionState.FAILED, ExecutionState.PAUSED]:
-            state.execution_state = ExecutionState.RUNNING
+        yield "data: {}\n\n".format(json.dumps({
+            "event": "diligence_complete",
+            "status": state.status.value,
+            "recommendation": state.recommendation,
+            "execution_state": state.execution_state.value
+        }))
 
-        current_node_name = entry
-        step_count = 0
+    async def approve(
+        self,
+        state: DiligenceState,
+        db_session: Optional[AsyncSession] = None
+    ) -> DiligenceState:
+        """
+        Record a human's approval of the current pause and continue after the node that
+        paused, without repeating the work before it.
 
-        while current_node_name != END and step_count < self.max_step_limit:
-            step_count += 1
-            node = self.nodes.get(current_node_name)
-            if not node:
-                raise RuntimeError(f"Node '{current_node_name}' referenced but not found in graph.")
+        Approval means "seen, carry on". It does not resolve anything: contradictions
+        and questions stay OPEN, so they still count against the recommendation. They
+        just stop pausing the run. Anything raised later pauses it again.
+        """
+        state.approved_review_reasons.extend(
+            r for r in state.human_review_reasons if r not in state.approved_review_reasons
+        )
+        open_items = [c.id for c in state.contradictions if c.status != "RESOLVED"]
+        open_items += [q.id for q in state.open_questions if q.status == "OPEN"]
+        state.reviewed_item_ids.extend(i for i in open_items if i not in state.reviewed_item_ids)
+        self._clear_pause(state)
 
-            iteration = state.iteration_counts.get(current_node_name, 0)
-            state.iteration_counts[current_node_name] = iteration + 1
+        if not state.checkpoint_history:
+            return await self.run(state, db_session=db_session)
 
-            start_evt = {
-                "event": "node_start",
-                "node": current_node_name,
-                "iteration": iteration + 1
-            }
-            yield f"data: {json.dumps(start_evt)}\n\n"
+        last = state.checkpoint_history[-1]
+        if last.node_id not in self.nodes:
+            raise ValueError(f"Cannot continue: node '{last.node_id}' is not in this graph.")
+        if last.status == ExecutionState.FAILED:
+            # A failed node never finished, so continuing means running it again.
+            return await self.run(state, db_session=db_session, start_node=last.node_id)
+        # Routed again rather than read from the checkpoint, whose routing decision was
+        # made before the approval.
+        next_node, _ = self._route(last.node_id, state)
+        return await self.run(state, db_session=db_session, start_node=next_node)
 
-            start_time = time.perf_counter()
-            logger.info(f"Executing graph node '{current_node_name}' (iteration {iteration + 1})")
+    def _next_node(self, node_name: str, state: DiligenceState) -> str:
+        if node_name in self.conditional_edges:
+            return self.conditional_edges[node_name].resolve(state)
+        return self.edges.get(node_name, END)
+
+    def _route(self, node_name: str, state: DiligenceState) -> Tuple[str, bool]:
+        """
+        Pick the next node and decide whether to pause first. Checked on both sides of
+        routing: an approved reason must not steer the route, and a routing function can
+        itself ask for a human (see analyst_critic_judge_condition).
+        """
+        self._pause_if_needed(state)
+        next_node = self._next_node(node_name, state)
+        return next_node, self._pause_if_needed(state)
+
+    def _compile(self, db_session: Optional[AsyncSession]):
+        """Build the LangGraph for one run. LangGraph owns the loop, routing and step limit."""
+        builder = StateGraph(EngineState)
+        for name in self.nodes:
+            builder.add_node(name, self._make_step(name, db_session))
+            # Failures and pauses set "next" to END, so every node routes through it.
+            builder.add_conditional_edges(name, lambda s: s["next"])
+        builder.add_conditional_edges(START, lambda s: s["next"])
+        return builder.compile(name=self.name)
+
+    def _make_step(self, name: str, db_session: Optional[AsyncSession]):
+        async def step(graph_state: EngineState) -> Dict[str, Any]:
+            # The state object is shared and changed in place, as the nodes expect.
+            state = graph_state["diligence"]
+            iteration = state.iteration_counts.get(name, 0)
+            state.iteration_counts[name] = iteration + 1
+
+            logger.info(f"Executing graph node '{name}' (iteration {iteration + 1})")
+            started = time.perf_counter()
             try:
-                state = await node.execute(state, iteration=iteration)
+                await self.nodes[name].execute(state, iteration=iteration)
             except Exception as e:
-                logger.error(f"Execution error in node '{current_node_name}': {e}", exc_info=True)
-                state.execution_state = ExecutionState.FAILED
-                state.status = DiligenceStatus.FAILED
-
-                last_cp_id = state.checkpoint_history[-1].checkpoint_id if state.checkpoint_history else None
-
-                state.failure_details = FailureDetails(
-                    failed_node=current_node_name,
-                    error_type=type(e).__name__,
-                    error_message=str(e),
-                    retryable=True,
-                    last_successful_checkpoint_id=last_cp_id,
-                    suggested_recovery_action=f"Retry execution from node '{current_node_name}' or checkpoint '{last_cp_id}'",
-                    affected_artifacts=[]
-                )
-
-                if db_session is not None:
-                    await self._persist_failure_and_checkpoint(state, current_node_name, e, db_session)
-
-                err_evt = {
+                logger.error(f"Execution error in node '{name}': {e}", exc_info=True)
+                await self._record_failure(state, name, e, db_session)
+                return {"next": END, "events": [{
                     "event": "node_error",
-                    "node": current_node_name,
+                    "node": name,
                     "error_type": type(e).__name__,
                     "error_message": str(e),
                     "execution_state": ExecutionState.FAILED.value
-                }
-                yield f"data: {json.dumps(err_evt)}\n\n"
-                break
+                }]}
+            duration_ms = round((time.perf_counter() - started) * 1000, 2)
 
-            duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
-
-            # Apply deployment policies
-            self._apply_deployment_config_policies(state, current_node_name, iteration + 1)
-
-            eval_summary = None
-            if state.execution_history and state.execution_history[-1].evaluation_result:
-                eval_summary = state.execution_history[-1].evaluation_result.model_dump(mode="json")
-            elif state.evaluations:
-                matching_evals = [ev for ev in state.evaluations if ev.target_node == current_node_name]
-                if matching_evals:
-                    eval_summary = matching_evals[-1].model_dump(mode="json")
-
-            complete_evt = {
-                "event": "node_complete",
-                "node": current_node_name,
-                "duration_ms": duration_ms,
-                "evaluation": eval_summary
-            }
-            yield f"data: {json.dumps(complete_evt)}\n\n"
-
-            next_node = END
-            if current_node_name in self.conditional_edges:
-                cond_edge = self.conditional_edges[current_node_name]
-                next_node = cond_edge.resolve(state)
-            elif current_node_name in self.edges:
-                next_node = self.edges[current_node_name]
-
-            if state.execution_history:
-                state.execution_history[-1].next_edge_selected = next_node
-
-            cp_id = str(uuid.uuid4())
-            exec_id = state.execution_history[-1].execution_id if state.execution_history else str(uuid.uuid4())
-            dep_id = state.deployment_id or (state.deployment_config.deployment_id if state.deployment_config else "default")
-
-            checkpoint_rec = CheckpointRecord(
-                checkpoint_id=cp_id,
-                execution_id=exec_id,
-                deployment_id=dep_id,
-                investment_id=state.investment_id,
-                node_id=current_node_name,
-                graph_state_version=1,
-                iteration_count=iteration + 1,
-                evaluation_results=eval_summary or {},
-                routing_decision=next_node,
-                status=state.execution_state,
-                timestamp=datetime.now(timezone.utc)
+            self._apply_deployment_config_policies(state, name, iteration + 1)
+            next_node, paused = self._route(name, state)
+            evaluation = await self._record_checkpoint(
+                state, name, iteration + 1, next_node, db_session
             )
-            state.checkpoint_history.append(checkpoint_rec)
 
-            if db_session is not None:
-                await self._persist_state_and_checkpoint(state, checkpoint_rec, db_session)
+            events: List[Dict[str, Any]] = [{
+                "event": "node_complete",
+                "node": name,
+                "duration_ms": duration_ms,
+                "evaluation": evaluation
+            }]
+            if paused:
+                logger.info(f"Human review required. Pausing graph after node '{name}'.")
+                events.append({"event": "human_review", "reasons": state.human_review_reasons})
+                return {"next": END, "events": events}
+            return {"next": next_node, "events": events}
 
-            if state.human_review_required or state.status == DiligenceStatus.HUMAN_REVIEW or state.execution_state == ExecutionState.WAITING_FOR_HUMAN:
-                logger.info(f"Human review required. Interrupting graph execution after node '{current_node_name}'.")
-                state.execution_state = ExecutionState.WAITING_FOR_HUMAN
-                state.status = DiligenceStatus.HUMAN_REVIEW
-                hr_evt = {
-                    "event": "human_review",
-                    "reasons": state.human_review_reasons or []
-                }
-                yield f"data: {json.dumps(hr_evt)}\n\n"
-                break
+        return step
 
-            current_node_name = next_node
+    async def _events(
+        self,
+        state: DiligenceState,
+        db_session: Optional[AsyncSession],
+        start_node: Optional[str]
+    ) -> AsyncGenerator[Dict[str, Any], None]:
+        """Run the graph on state, which is changed in place, yielding progress events."""
+        entry = start_node or self.entry_point
+        if not entry:
+            raise ValueError("Graph entry point is not set.")
+        if entry != END and entry not in self.nodes:
+            raise RuntimeError(f"Node '{entry}' referenced but not found in graph.")
 
-        if step_count >= self.max_step_limit:
+        state.execution_state = ExecutionState.RUNNING
+        if not state.human_review_required:
+            self._clear_pause(state)
+        if entry == self.entry_point:
+            # A fresh analysis can reach new conclusions, so old approvals don't carry over.
+            state.approved_review_reasons = []
+            state.reviewed_item_ids = []
+
+        def starting(node: str) -> Dict[str, Any]:
+            return {
+                "event": "node_start",
+                "node": node,
+                "iteration": state.iteration_counts.get(node, 0) + 1
+            }
+
+        # Events travel in the graph's updates because LangGraph's stream writer does not
+        # work in async code before Python 3.11, and this app supports 3.10.
+        graph = self._compile(db_session)
+        try:
+            if entry != END:
+                yield starting(entry)
+            async for update in graph.astream(
+                {"diligence": state, "next": entry, "events": []},
+                {"recursion_limit": self.max_step_limit},
+                stream_mode="updates"
+            ):
+                for result in update.values():
+                    for event in result["events"]:
+                        yield event
+                    if result["next"] != END:
+                        yield starting(result["next"])
+        except GraphRecursionError:
             logger.warning(f"Graph execution hit step limit of {self.max_step_limit}")
+            return
 
-        if current_node_name == END and state.execution_state == ExecutionState.RUNNING:
+        if state.execution_state == ExecutionState.RUNNING:
             state.execution_state = ExecutionState.COMPLETED
 
-        status_val = state.status.value if hasattr(state.status, "value") else str(state.status)
-        dc_evt = {
-            "event": "diligence_complete",
-            "status": status_val,
-            "recommendation": state.recommendation,
-            "execution_state": state.execution_state.value if hasattr(state.execution_state, "value") else str(state.execution_state)
-        }
-        yield f"data: {json.dumps(dc_evt)}\n\n"
+    @staticmethod
+    def _clear_pause(state: DiligenceState):
+        state.human_review_required = False
+        state.human_review_reasons = []
+        state.execution_state = ExecutionState.RUNNING
+        if state.status == DiligenceStatus.HUMAN_REVIEW:
+            state.status = DiligenceStatus.SPECIALIST_DILIGENCE
+
+    def _pause_if_needed(self, state: DiligenceState) -> bool:
+        """Set the paused state if a human is needed for something not already approved."""
+        wants_review = (
+            state.human_review_required
+            or state.status == DiligenceStatus.HUMAN_REVIEW
+            or state.execution_state == ExecutionState.WAITING_FOR_HUMAN
+        )
+        if not wants_review:
+            return False
+
+        new_reasons = [
+            r for r in state.human_review_reasons if r not in state.approved_review_reasons
+        ]
+        if state.human_review_reasons and not new_reasons:
+            self._clear_pause(state)
+            return False
+
+        state.human_review_required = True
+        state.human_review_reasons = new_reasons
+        state.execution_state = ExecutionState.WAITING_FOR_HUMAN
+        state.status = DiligenceStatus.HUMAN_REVIEW
+        return True
+
+    async def _record_checkpoint(
+        self,
+        state: DiligenceState,
+        node_name: str,
+        iteration: int,
+        next_node: str,
+        db_session: Optional[AsyncSession]
+    ) -> Optional[Dict[str, Any]]:
+        """Append and persist a checkpoint. Returns the node's evaluation, if it has one."""
+        log_entry = state.execution_history[-1]
+        log_entry.next_edge_selected = next_node
+
+        evaluation = log_entry.evaluation_result
+        if evaluation is None:
+            matching = [ev for ev in state.evaluations if ev.target_node == node_name]
+            evaluation = matching[-1] if matching else None
+        eval_summary = evaluation.model_dump(mode="json") if evaluation else None
+
+        checkpoint_rec = CheckpointRecord(
+            checkpoint_id=str(uuid.uuid4()),
+            execution_id=log_entry.execution_id,
+            deployment_id=self._deployment_id(state),
+            investment_id=state.investment_id,
+            node_id=node_name,
+            graph_state_version=1,
+            iteration_count=iteration,
+            evaluation_results=eval_summary or {},
+            routing_decision=next_node,
+            status=state.execution_state,
+            timestamp=datetime.now(timezone.utc)
+        )
+        state.checkpoint_history.append(checkpoint_rec)
+        if db_session is not None:
+            await self._persist_state_and_checkpoint(state, checkpoint_rec, db_session)
+        return eval_summary
+
+    async def _record_failure(
+        self,
+        state: DiligenceState,
+        node_name: str,
+        error: Exception,
+        db_session: Optional[AsyncSession]
+    ):
+        state.execution_state = ExecutionState.FAILED
+        state.status = DiligenceStatus.FAILED
+        last_cp_id = state.checkpoint_history[-1].checkpoint_id if state.checkpoint_history else None
+        state.failure_details = FailureDetails(
+            failed_node=node_name,
+            error_type=type(error).__name__,
+            error_message=str(error),
+            retryable=True,
+            last_successful_checkpoint_id=last_cp_id,
+            suggested_recovery_action=f"Retry execution from node '{node_name}' or checkpoint '{last_cp_id}'",
+            affected_artifacts=[]
+        )
+        if db_session is not None:
+            await self._persist_failure_and_checkpoint(state, node_name, error, db_session)
+
+    @staticmethod
+    def _deployment_id(state: DiligenceState) -> str:
+        return state.deployment_id or (
+            state.deployment_config.deployment_id if state.deployment_config else "default"
+        )
 
     async def start_from_checkpoint(
         self,
@@ -579,7 +605,7 @@ class GraphEngine:
         db_session.add(db_fail)
 
         cp_id = str(uuid.uuid4())
-        deployment_id = state.deployment_id or (state.deployment_config.deployment_id if state.deployment_config else "default")
+        deployment_id = self._deployment_id(state)
 
         fail_cp_rec = CheckpointRecord(
             checkpoint_id=cp_id,

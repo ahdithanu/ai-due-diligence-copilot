@@ -119,9 +119,6 @@ async def resume_diligence_execution(
     if action_upper not in ["APPROVE", "REJECT", "ADD_EVIDENCE"]:
         raise HTTPException(status_code=400, detail="Invalid action. Must be APPROVE, REJECT, or ADD_EVIDENCE")
 
-    # Clear human review flag
-    state.human_review_required = False
-
     # Process new evidence if supplied
     added_ev_count = 0
     if action_upper == "ADD_EVIDENCE" and req.new_evidence:
@@ -166,12 +163,22 @@ async def resume_diligence_execution(
         await db.commit()
         return state
 
-    # Resume graph execution for APPROVE or ADD_EVIDENCE
-    state.status = DiligenceStatus.SPECIALIST_DILIGENCE
     model_adapter = MockModelAdapter()
     graph = build_full_diligence_graph(model_adapter=model_adapter)
 
-    final_state = await graph.run(state, db_session=db)
+    if action_upper == "APPROVE":
+        # Continue after the node that paused.
+        final_state = await graph.approve(state, db_session=db)
+    else:
+        # New evidence can change any analysis, so start again from the first node.
+        state.human_review_required = False
+        final_state = await graph.run(state, db_session=db)
+
+    # The engine saves after each node, which misses the final COMPLETED state, and
+    # saves nothing at all if there was no node left to run.
+    inv.status = final_state.status.value
+    inv.state_snapshot_json = final_state.model_dump(mode="json")
+    await db.commit()
     return final_state
 
 

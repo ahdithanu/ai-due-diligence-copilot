@@ -189,14 +189,16 @@ class SkepticNode(BaseNode):
         # 2. Check for Unresolved High/Critical Contradictions
         critical_contradictions = [c for c in state.contradictions if c.status == "OPEN" and c.materiality in [MaterialityLevel.HIGH, MaterialityLevel.CRITICAL]]
         if critical_contradictions:
-            critical_flaws_found = True
+            critical_flaws_found = any(c.id not in state.reviewed_item_ids for c in critical_contradictions)
             for c in critical_contradictions:
                 critiques.append(f"CRITICAL FLAW: Unresolved contradiction ({c.materiality}): {c.description}")
 
         # 3. Check for Unanswered Critical Diligence Questions
         unanswered_critical_q = [q for q in state.open_questions if q.status == "OPEN" and q.materiality in [MaterialityLevel.HIGH, MaterialityLevel.CRITICAL]]
         if unanswered_critical_q:
-            critical_flaws_found = True
+            critical_flaws_found = critical_flaws_found or any(
+                q.id not in state.reviewed_item_ids for q in unanswered_critical_q
+            )
             for q in unanswered_critical_q:
                 critiques.append(f"UNANSWERED QUESTION ({q.materiality}): {q.question}")
 
@@ -323,14 +325,17 @@ def skeptic_routing_condition(state: DiligenceState) -> str:
     """
     Conditional routing edge function for Skeptic evaluation.
     Routes state to 'GapDetector' if critical unresolved flaws exist (or human review required),
-    else routes to 'ICSynthesizer'.
+    else routes to 'ICSynthesizer'. Flaws a human has already approved don't count, or an
+    approved deal would circle back to GapDetector forever.
     """
     # Check if skeptic critique or state indicates critical flaws / human review / unresolved gaps
     has_critical_flaws = state.human_review_required or any(
         c.status == "OPEN" and c.materiality in [MaterialityLevel.HIGH, MaterialityLevel.CRITICAL]
+        and c.id not in state.reviewed_item_ids
         for c in state.contradictions
     ) or any(
         q.status == "OPEN" and q.materiality in [MaterialityLevel.HIGH, MaterialityLevel.CRITICAL]
+        and q.id not in state.reviewed_item_ids
         for q in state.open_questions
     )
 

@@ -266,6 +266,9 @@ class DiligenceState(BaseModel):
     iteration_counts: Dict[str, int] = Field(default_factory=dict)
     human_review_required: bool = False
     human_review_reasons: List[str] = Field(default_factory=list)
+    # What a human has already approved, so the same thing doesn't pause the run twice.
+    approved_review_reasons: List[str] = Field(default_factory=list)
+    reviewed_item_ids: List[str] = Field(default_factory=list)  # contradictions, questions
     execution_history: List[ExecutionLogEntry] = Field(default_factory=list)
     chat_history: List["ChatMessage"] = Field(default_factory=list)
     data_room_requests: List["DataRoomRequest"] = Field(default_factory=list)
