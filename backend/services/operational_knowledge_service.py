@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from backend.domain.schemas import OperationalKnowledgeItem
 
 DEFAULT_KNOWLEDGE_BASE: List[Dict[str, Any]] = [

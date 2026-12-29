@@ -1,10 +1,8 @@
 name: Deploy to AWS ECS
 
+# Manual only: Actions tab > Deploy to AWS ECS > Run workflow. Check CI is green first.
 on:
-  workflow_run:
-    workflows: ["AI Due Diligence Copilot CI"]
-    types: [completed]
-    branches: [main]
+  workflow_dispatch:
 
 env:
   AWS_REGION: us-east-1
@@ -17,7 +15,7 @@ jobs:
   deploy:
     name: Build, Push & Deploy to ECS Fargate
     runs-on: ubuntu-latest
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    if: github.ref == 'refs/heads/main'
     permissions:
       id-token: write
       contents: read

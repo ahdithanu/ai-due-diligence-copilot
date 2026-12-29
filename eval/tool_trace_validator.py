@@ -48,7 +48,7 @@ TOOL_REGISTRY: Dict[str, Any] = {
 
 class ToolCallStageResult(BaseModel):
     stage_name: str
-    passed: boolean = False  # Fixed type: bool
+    passed: bool = False
     error_code: Optional[str] = None
     detail: str
 

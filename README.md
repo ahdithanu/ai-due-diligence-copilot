@@ -149,7 +149,7 @@ The shared graph state (`DiligenceState`) is defined via strict Pydantic v2 sche
 
 - **Backend Framework**: Python 3.10+, FastAPI
 - **Database Layer**: SQLAlchemy 2.0 (Async), SQLite / PostgreSQL, Alembic
-- **Graph Orchestration**: Custom Async State Machine (`GraphEngine`) supporting conditional edges, loop state retention, and DB snapshot persistence
+- **Graph Orchestration**: LangGraph, wrapped by `GraphEngine` for escalation policies, human pauses that continue where they stopped, and DB snapshot persistence
 - **Frontend Layer**: React 18, TypeScript, Vite, Vanilla CSS (Dark Mode, Glassmorphism, Micro-animations)
 - **Testing**: `pytest`, `pytest-asyncio`, `httpx` (49 unit, integration, and adversarial tests passing)
 
